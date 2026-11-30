@@ -81,7 +81,7 @@
     "min_speed_mps": 3.6,
     "max_speed_mps": 5.2,
     "tick_interval_sec": 1.0,
-    "tick_interval_jitter_ratio": 0.12,
+    "tick_interval_jitter_ratio": 0.0,
     "route_variation_radius_m": 0.0,
     "route_subdivide_points": 0,
     "route_midpoint_variation_radius_m": 0.0,
