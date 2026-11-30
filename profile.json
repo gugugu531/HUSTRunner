@@ -109,7 +109,7 @@
     "gps_drift_smoothing_ratio": 0.06,
     "preserve_first_route_point": true,
     "distance_scale": 0.94,
-    "distance_limit_m": 3200,
+    "distance_limit_m": 2100,
     "route_mode": "track_400m",
     "track_straight_sample_points": 10,
     "track_curve_sample_points": 18,
