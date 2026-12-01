@@ -966,10 +966,12 @@ def simulate_walk(ctx: JsonDict) -> None:
 
     idx, seg_dist, total_dist = 0, 0.0, 0.0
     t_start = t_prev = time.perf_counter()
+    last_return, last_call = t_start, 0.0
     speed, speed_mode, speed_duration = new_target_speed()
     target_speed = speed
     next_speed_update = t_prev + speed_duration
-    next_tick = t_prev + tick_interval_sec
+    period = max(0.05, tick_interval_sec)
+    next_tick = t_prev + period
     micro_speed_factor = 1.0
     route_drift_m = 0.0
     target_route_drift_m = random.uniform(-route_drift_radius_m, route_drift_radius_m) if route_drift_radius_m > 0 else 0.0
@@ -997,9 +999,9 @@ def simulate_walk(ctx: JsonDict) -> None:
         now = time.perf_counter()
         if now < next_tick:
             time.sleep(next_tick - now)
-            now = next_tick
+            now = time.perf_counter()
         tick_factor = random.uniform(1 - tick_interval_jitter_ratio, 1 + tick_interval_jitter_ratio)
-        next_tick += max(0.05, tick_interval_sec * tick_factor)
+        motion_dt = min(period, now + last_call - last_return)
 
         dt = now - t_prev
         t_prev = now
@@ -1025,7 +1027,7 @@ def simulate_walk(ctx: JsonDict) -> None:
         if now < pause_until:
             move_speed = 0.0
 
-        move = move_speed * dt * distance_scale
+        move = move_speed * motion_dt * distance_scale
         seg_dist += move
         total_dist += move
 
@@ -1070,7 +1072,12 @@ def simulate_walk(ctx: JsonDict) -> None:
                 )
             gps_drift_east_m += (target_gps_drift_east_m - gps_drift_east_m) * gps_drift_smoothing_ratio
             gps_drift_north_m += (target_gps_drift_north_m - gps_drift_north_m) * gps_drift_smoothing_ratio
+        send_start = time.perf_counter()
         set_location(ctx["mgr"], ctx["instance"], lon, lat, ctx["jitter_m"], (gps_drift_east_m, gps_drift_north_m))
+        last_return = time.perf_counter()
+        period = max(0.05, tick_interval_sec * tick_factor)
+        last_call = min(last_return - send_start, period)
+        next_tick = max(now + period, last_return + last_call)
 
         frame += 1
         elapsed = now - t_start
