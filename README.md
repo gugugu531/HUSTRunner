@@ -7,6 +7,7 @@ HustRunner 是一个基于 MuMu 模拟器的校园跑自动化脚本。脚本通
 主要能力：
 
 - 按配置路线循环模拟定位，支持速度随机、路径轻微扰动和定位抖动。
+- 可选通过 Frida 在 Android `system_server` 层注入真实 GPS 速度（`Location.speed` / `vel`），解决 MuMu 12 默认将 `vel` 写死在 `~0.02 m/s`（`0.07 km/h`）导致速度图异常的问题。
 - 通过图片模板自动点击跑步流程中的关键按钮。
 - 达到配置距离后执行结束流程。
 
@@ -172,6 +173,25 @@ HustRunner 是一个基于 MuMu 模拟器的校园跑自动化脚本。脚本通
   "max_attempts": 8
 }
 ```
+
+### GPS 速度（`vel`）系统层注入（Frida）
+
+MuMu 12 的 `MuMuManager control tool location` 只支持写入经纬度，底层虚拟 GPS 会把每帧 `android.location.Location` 的速度字段 `vel`（`Location.getSpeed()`）写死在 `0.0200 ~ 0.0210 m/s`（约 `0.07 km/h`）。
+
+安装 `frida==16.7.19`（已列入 `requirements.txt`）后，脚本默认会在启动时启用 `FridaVelInjector`：
+
+- 通过 `adb root` 在模拟器运行 `frida-server`（**无需开启模拟器内置 `su`**），首次运行时会自动检测模拟器架构并从 GitHub Releases 下载对应版本的 `frida-server` 缓存到 `~/.cache/hustrunner/` 并推送至模拟器。
+- **仅 Hook `system_server` 中的 `LocationProviderManager("gps").onReportLocation`**，复制原生 `Location` 并仅替换 `setSpeed()` 为当前帧真实位移速度（附加 `±0.05 m/s` 微波动），不附加目标 App 进程，且 `Location.isMock()` 保持原生 `false`。
+- 如果未安装 `frida` 或初始化失败，脚本会自动打印提示并回退到原 MuMu 默认定位逻辑。
+
+相关命令行参数：
+
+- `--no-frida-vel`：关闭 Frida GPS `vel` 注入，使用原版 MuMu 行为。
+- `--frida-port <PORT>`：自定义 `frida-server` 本地监听/转发端口（默认 `27045`）。
+- `--frida-server-path <REMOTE_PATH>`：模拟器端服务端路径（默认 `/data/local/tmp/sys_gnss_d`）。
+- `--frida-server-local <LOCAL_PATH>`：网络受限时，指定本地已下载的 `frida-server` 二进制或 `.xz` 压缩包，跳过在线下载。
+
+> 注意：请使用 `frida==16.7.19`（Frida 17+ 默认移除了内置 Java 桥，内联 JS 脚本不兼容）。
 
 ## 调试方式
 

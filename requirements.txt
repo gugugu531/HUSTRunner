@@ -1,2 +1,3 @@
 opencv-python
 prettytable
+frida==16.7.19
