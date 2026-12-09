@@ -1,11 +1,13 @@
 import argparse
 import json
+import lzma
 import math
 import os
 import random
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,6 +21,11 @@ try:
 except ImportError:
     PrettyTable = None
 
+try:
+    import frida
+except ImportError:
+    frida = None
+
 
 CLR_A = "\x1b[01;38;5;117m"
 CLR_P = "\x1b[01;38;5;153m"
@@ -30,6 +37,292 @@ CLR_RST = "\x1b[0m"
 JsonDict = Dict[str, Any]
 Route = List[Tuple[float, float]]
 PointM = Tuple[float, float]
+
+
+FRIDA_VEL_HOOK_JS = r"""
+'use strict';
+var velState = {
+    enabled: false,
+    speed: 0.0,
+    noise: 0.05,
+    interceptCount: 0,
+    lastOrigSpeed: 0.0,
+    lastNewSpeed: 0.0
+};
+
+Java.perform(function () {
+    var LPM = Java.use('com.android.server.location.provider.LocationProviderManager');
+    var Location = Java.use('android.location.Location');
+    var LocationResult = Java.use('android.location.LocationResult');
+    var ArrayList = Java.use('java.util.ArrayList');
+    var origOnReport = LPM.onReportLocation.overload('android.location.LocationResult');
+
+    origOnReport.implementation = function (locationResult) {
+        var name = '';
+        try { name = this.getName(); } catch (e) {}
+        if (velState.enabled && name === 'gps' && locationResult !== null) {
+            try {
+                var srcList = locationResult.asList();
+                var outList = ArrayList.$new();
+                var n = srcList.size();
+                for (var i = 0; i < n; i++) {
+                    var origLoc = Java.cast(srcList.get(i), Location);
+                    var copy = Location.$new(origLoc);
+                    var spd = Number(velState.speed);
+                    if (spd > 0.2 && velState.noise > 0) {
+                        spd = Math.max(0.0, spd + (Math.random() * 2.0 - 1.0) * velState.noise);
+                    } else if (spd < 0.0) {
+                        spd = 0.0;
+                    }
+                    copy.setSpeed(spd);
+                    if (i === n - 1) {
+                        velState.lastOrigSpeed = origLoc.getSpeed();
+                        velState.lastNewSpeed = copy.getSpeed();
+                    }
+                    outList.add(copy);
+                }
+                velState.interceptCount += 1;
+                return origOnReport.call(this, LocationResult.create(outList));
+            } catch (e) {
+                send({ type: 'hook_error', error: e.toString() });
+            }
+        }
+        return origOnReport.call(this, locationResult);
+    };
+
+    send({ type: 'ready' });
+});
+
+rpc.exports = {
+    setSpeed: function (speedMps, noiseMps) {
+        velState.speed = Math.max(0.0, Number(speedMps) || 0.0);
+        if (noiseMps !== undefined && noiseMps !== null) {
+            velState.noise = Math.max(0.0, Number(noiseMps) || 0.0);
+        }
+        velState.enabled = true;
+        return { ok: true, speed: velState.speed };
+    },
+    clearOverride: function () {
+        velState.enabled = false;
+        return { ok: true };
+    },
+    getStats: function () {
+        return {
+            enabled: velState.enabled,
+            speed: velState.speed,
+            interceptCount: velState.interceptCount,
+            lastOrigSpeed: velState.lastOrigSpeed,
+            lastNewSpeed: velState.lastNewSpeed
+        };
+    }
+};
+"""
+
+
+class FridaVelInjector:
+    """Hooks system_server LocationProviderManager('gps') to override Location.speed (vel) only."""
+
+    ABI_MAP = {
+        "x86_64": "x86_64",
+        "x86": "x86",
+        "arm64-v8a": "arm64",
+        "armeabi-v7a": "arm",
+        "armeabi": "arm",
+    }
+
+    def __init__(
+        self,
+        adb: Path,
+        serial: Optional[str],
+        port: int = 27045,
+        remote_server: str = "/data/local/tmp/sys_gnss_d",
+        local_server: Optional[Path] = None,
+        debug: bool = False,
+    ) -> None:
+        self.adb = adb
+        self.serial = serial
+        self.port = port
+        self.remote_server = remote_server
+        self.local_server = local_server
+        self.debug = debug
+        self.session = None
+        self.script = None
+        self.active = False
+        self.last_speed = 0.0
+
+    def _adb_out(self, args: List[str], timeout: float = 15.0) -> str:
+        return subprocess.check_output(
+            adb_cmd(self.adb, self.serial, args),
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        ).strip()
+
+    def _ensure_remote_server(self, version: str) -> None:
+        check_out = self._adb_out(
+            ["shell", f"if [ -x {self.remote_server} ]; then {self.remote_server} --version 2>/dev/null || echo UNKNOWN; else echo MISSING; fi"]
+        )
+        if check_out == version:
+            return
+
+        local_bin = self._resolve_local_server(version)
+        server_name = Path(self.remote_server).name
+        subprocess.run(
+            adb_cmd(self.adb, self.serial, ["shell", f"pkill -f {server_name} 2>/dev/null || true"]),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+        print(f"{CLR_C}[frida-vel] pushing frida-server ({version}) -> {self.remote_server}{CLR_RST}")
+        self._adb_out(["push", str(local_bin), self.remote_server], timeout=60.0)
+        self._adb_out(["shell", f"chmod 755 {self.remote_server}"], timeout=10.0)
+
+    def _resolve_local_server(self, version: str) -> Path:
+        cache_dir = Path.home() / ".cache" / "hustrunner"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.local_server is not None:
+            src = self.local_server.expanduser().resolve()
+            if not src.is_file():
+                raise FileNotFoundError(f"local frida-server not found: {src}")
+            if src.suffix == ".xz":
+                out_bin = cache_dir / src.stem
+                if not out_bin.is_file():
+                    out_bin.write_bytes(lzma.decompress(src.read_bytes()))
+                return out_bin
+            return src
+
+        raw_abi = self._adb_out(["shell", "getprop ro.product.cpu.abi"]).strip()
+        frida_abi = self.ABI_MAP.get(raw_abi)
+        if not frida_abi:
+            raise RuntimeError(f"unsupported emulator ABI for frida-server: {raw_abi}")
+
+        bin_name = f"frida-server-{version}-android-{frida_abi}"
+        cached_bin = cache_dir / bin_name
+        if cached_bin.is_file() and cached_bin.stat().st_size > 1_000_000:
+            return cached_bin
+
+        url = f"https://github.com/frida/frida/releases/download/{version}/{bin_name}.xz"
+        xz_path = cache_dir / f"{bin_name}.xz"
+        print(f"{CLR_C}[frida-vel] downloading {url}{CLR_RST}")
+        urllib.request.urlretrieve(url, xz_path)
+        cached_bin.write_bytes(lzma.decompress(xz_path.read_bytes()))
+        try:
+            xz_path.unlink()
+        except OSError:
+            pass
+        return cached_bin
+
+    def start(self) -> bool:
+        if frida is None:
+            print(
+                f"{CLR_A}[frida-vel] frida not installed (install frida==16.7.19 to enable real GPS vel); "
+                f"falling back to default MuMu vel.{CLR_RST}"
+            )
+            return False
+
+        version = str(getattr(frida, "__version__", ""))
+        major = int(version.split(".")[0]) if version and version.split(".")[0].isdigit() else 0
+        if major >= 17:
+            print(
+                f"{CLR_A}[frida-vel] detected frida {version}; Frida 17+ removed the built-in Java bridge. "
+                f"Install frida==16.7.19 for inline JS hooks. Falling back to default MuMu vel.{CLR_RST}"
+            )
+            return False
+
+        try:
+            if self.serial:
+                subprocess.run([str(self.adb), "connect", self.serial], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            uid_out = self._adb_out(["shell", "id"])
+            if "uid=0(root)" not in uid_out:
+                subprocess.run(adb_cmd(self.adb, self.serial, ["root"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(1.5)
+                if self.serial:
+                    subprocess.run([str(self.adb), "connect", self.serial], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            self._ensure_remote_server(version)
+
+            server_name = Path(self.remote_server).name
+            ps_out = self._adb_out(["shell", f"ps -A | grep {server_name} || true"])
+            if server_name not in ps_out:
+                subprocess.run(
+                    adb_cmd(
+                        self.adb,
+                        self.serial,
+                        ["shell", f"{self.remote_server} -D -l 127.0.0.1:{self.port} >/dev/null 2>&1 </dev/null"],
+                    ),
+                    timeout=5.0,
+                )
+                time.sleep(1.0)
+
+            self._adb_out(["forward", f"tcp:{self.port}", f"tcp:{self.port}"])
+            device = frida.get_device_manager().add_remote_device(f"127.0.0.1:{self.port}")
+            self.session = device.attach("system_server")
+            self.script = self.session.create_script(FRIDA_VEL_HOOK_JS)
+            ready: List[bool] = []
+
+            def on_message(msg, _data):
+                if msg.get("type") == "send":
+                    payload = msg.get("payload")
+                    if isinstance(payload, dict) and payload.get("type") == "ready":
+                        ready.append(True)
+                    elif self.debug:
+                        print(f"{CLR_C}[frida-vel] {payload}{CLR_RST}")
+                elif msg.get("type") == "error":
+                    print(f"{CLR_A}[frida-vel] {msg.get('stack', msg)}{CLR_RST}")
+
+            self.script.on("message", on_message)
+            self.script.load()
+            deadline = time.time() + 5.0
+            while not ready and time.time() < deadline:
+                time.sleep(0.05)
+            self.active = bool(ready)
+            if self.active:
+                self.set_speed(0.0, 0.0)
+                print(f"{CLR_C}[frida-vel] hooked system_server gps velocity override (127.0.0.1:{self.port}){CLR_RST}")
+            return self.active
+        except Exception as exc:
+            print(f"{CLR_A}[frida-vel] init failed ({exc}); falling back to default MuMu vel.{CLR_RST}")
+            self.close()
+            return False
+
+    def set_speed(self, speed_mps: float, noise_mps: float = 0.05) -> None:
+        self.last_speed = max(0.0, float(speed_mps))
+        if not self.active or self.script is None:
+            return
+        try:
+            self.script.exports_sync.set_speed(self.last_speed, noise_mps)
+        except Exception as exc:
+            if self.debug:
+                print(f"{CLR_A}[frida-vel] set_speed failed: {exc}{CLR_RST}")
+
+    def get_stats(self) -> Optional[JsonDict]:
+        if not self.active or self.script is None:
+            return None
+        try:
+            return self.script.exports_sync.get_stats()
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self.script is not None:
+            try:
+                self.script.exports_sync.clear_override()
+            except Exception:
+                pass
+            try:
+                self.script.unload()
+            except Exception:
+                pass
+            self.script = None
+        if self.session is not None:
+            try:
+                self.session.detach()
+            except Exception:
+                pass
+            self.session = None
+        self.active = False
 
 
 def load_profile(path: Path) -> JsonDict:
@@ -1072,6 +1365,11 @@ def simulate_walk(ctx: JsonDict) -> None:
                 )
             gps_drift_east_m += (target_gps_drift_east_m - gps_drift_east_m) * gps_drift_smoothing_ratio
             gps_drift_north_m += (target_gps_drift_north_m - gps_drift_north_m) * gps_drift_smoothing_ratio
+        vel_injector = ctx.get("vel_injector")
+        if vel_injector is not None:
+            real_vel_mps = move_speed * distance_scale if move_speed > 0 else 0.0
+            vel_injector.set_speed(real_vel_mps, 0.05 if real_vel_mps > 0.2 else 0.0)
+
         send_start = time.perf_counter()
         set_location(ctx["mgr"], ctx["instance"], lon, lat, ctx["jitter_m"], (gps_drift_east_m, gps_drift_north_m))
         last_return = time.perf_counter()
@@ -1086,11 +1384,28 @@ def simulate_walk(ctx: JsonDict) -> None:
         print_status(elapsed, move_speed, total_dist, frame)
 
         if total_dist >= distance_limit_m:
+            if vel_injector is not None:
+                stats = vel_injector.get_stats()
+                vel_injector.set_speed(0.0, 0.0)
+                if stats:
+                    print(
+                        f"{CLR_C}[frida-vel] intercepted={stats.get('interceptCount')} "
+                        f"last_orig_vel={stats.get('lastOrigSpeed', 0.0):.4f}m/s -> "
+                        f"last_new_vel={stats.get('lastNewSpeed', 0.0):.2f}m/s{CLR_RST}"
+                    )
             print(f"{CLR_A}distance limit reached{CLR_RST}")
             break
 
 
-def build_context(profile: JsonDict, profile_path: Path, cli_instance: Optional[str] = None) -> JsonDict:
+def build_context(
+    profile: JsonDict,
+    profile_path: Path,
+    cli_instance: Optional[str] = None,
+    enable_frida_vel: bool = True,
+    frida_port: int = 27045,
+    frida_server_path: str = "/data/local/tmp/sys_gnss_d",
+    frida_server_local: Optional[Path] = None,
+) -> JsonDict:
     ui = get_section(profile, "ui")
     apps = get_section(profile, "apps")
     motion = get_section(profile, "motion")
@@ -1104,6 +1419,18 @@ def build_context(profile: JsonDict, profile_path: Path, cli_instance: Optional[
     screenshot_path = Path(ui.get("screenshot_path", "screen.png"))
     if not screenshot_path.is_absolute():
         screenshot_path = base_dir / screenshot_path
+
+    vel_injector: Optional[FridaVelInjector] = None
+    if enable_frida_vel:
+        vel_injector = FridaVelInjector(
+            adb=adb,
+            serial=serial,
+            port=frida_port,
+            remote_server=frida_server_path,
+            local_server=frida_server_local,
+            debug=bool(ui.get("debug", False)),
+        )
+        vel_injector.start()
 
     ctx = {
         "profile": profile,
@@ -1120,6 +1447,7 @@ def build_context(profile: JsonDict, profile_path: Path, cli_instance: Optional[
         "launch_package": apps.get("launch_package", ""),
         "debug": bool(ui.get("debug", False)),
         "log_misses": bool(ui.get("log_misses", ui.get("debug", False))),
+        "vel_injector": vel_injector,
     }
     debug_log(ctx, f"profile_path={profile_path}")
     debug_log(ctx, f"image_dir={image_dir.resolve()}, exists={image_dir.is_dir()}")
@@ -1136,17 +1464,42 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Configurable MuMu location and UI automation runner.")
     parser.add_argument("profile", nargs="?", default=None, help="Path to profile JSON.")
     parser.add_argument("--instance", default=None, help="MuMu instance index. Skips interactive selection.")
+    parser.add_argument("--no-frida-vel", action="store_true", help="Disable Frida system_server GPS vel override.")
+    parser.add_argument("--frida-port", type=int, default=27045, help="Frida server port (default: 27045).")
+    parser.add_argument(
+        "--frida-server-path",
+        default="/data/local/tmp/sys_gnss_d",
+        help="Remote frida-server path on emulator.",
+    )
+    parser.add_argument(
+        "--frida-server-local",
+        default=None,
+        help="Optional local frida-server binary or .xz archive (skips GitHub download).",
+    )
     args = parser.parse_args()
 
     profile_path = Path(args.profile).resolve() if args.profile else Path(__file__).with_name("profile.example.json")
     profile = load_profile(profile_path)
-    ctx = build_context(profile, profile_path, args.instance)
+    ctx = build_context(
+        profile,
+        profile_path,
+        args.instance,
+        enable_frida_vel=not args.no_frida_vel,
+        frida_port=args.frida_port,
+        frida_server_path=args.frida_server_path,
+        frida_server_local=as_path(args.frida_server_local),
+    )
 
     ui = get_section(profile, "ui")
-    if not run_actions(ui.get("pre_actions", []), ctx):
-        sys.exit(f"{CLR_A}pre_actions failed; stop before simulate_walk.{CLR_RST}")
-    simulate_walk(ctx)
-    run_actions(ui.get("post_actions", []), ctx)
+    try:
+        if not run_actions(ui.get("pre_actions", []), ctx):
+            sys.exit(f"{CLR_A}pre_actions failed; stop before simulate_walk.{CLR_RST}")
+        simulate_walk(ctx)
+        run_actions(ui.get("post_actions", []), ctx)
+    finally:
+        vel_injector = ctx.get("vel_injector")
+        if vel_injector is not None:
+            vel_injector.close()
 
 
 if __name__ == "__main__":
